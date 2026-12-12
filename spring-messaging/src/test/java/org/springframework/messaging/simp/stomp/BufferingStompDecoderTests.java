@@ -16,14 +16,19 @@
 
 package org.springframework.messaging.simp.stomp;
 
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.LinkedBlockingQueue;
 
+import org.assertj.core.api.InstanceOfAssertFactories;
 import org.junit.jupiter.api.Test;
 
 import org.springframework.messaging.Message;
+import org.springframework.util.ReflectionUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
@@ -201,8 +206,70 @@ public class BufferingStompDecoderTests {
 				stompDecoder.decode(toByteBuffer(payload)));
 	}
 
+	@Test
+	void emptyChunksAreIgnored() {
+		BufferingStompDecoder stompDecoder = new BufferingStompDecoder(STOMP_DECODER, 128);
+
+		assertThat(stompDecoder.decode(toByteBuffer("SEND\ncontent-length:40\n\naaaaa"))).isEmpty();
+		for (int i = 0; i < 100; i++) {
+			assertThat(stompDecoder.decode(toByteBuffer(""))).isEmpty();
+		}
+
+		assertThat(stompDecoder).extracting("chunks", InstanceOfAssertFactories.ITERABLE).hasSize(1);
+	}
+
+	@Test
+	void bufferSizeIsTrackedWithoutIteratingBufferedChunks() {
+		BufferingStompDecoder stompDecoder = new BufferingStompDecoder(STOMP_DECODER, 128);
+		IterationCountingQueue chunks = new IterationCountingQueue();
+		Field field = ReflectionUtils.findField(BufferingStompDecoder.class, "chunks");
+		assertThat(field).isNotNull();
+		ReflectionUtils.makeAccessible(field);
+		ReflectionUtils.setField(field, stompDecoder, chunks);
+
+		String header = "SEND\ncontent-length:100\n\n";
+		assertThat(stompDecoder.decode(toByteBuffer(header))).isEmpty();
+		assertThat(stompDecoder.getBufferSize()).isEqualTo(header.length());
+		assertThat((int) stompDecoder.getExpectedContentLength()).isEqualTo(100);
+
+		int expectedSize = header.length();
+		while (expectedSize < 99) {
+			assertThat(stompDecoder.decode(toByteBuffer("a"))).isEmpty();
+			assertThat(stompDecoder.decode(toByteBuffer(""))).isEmpty();
+			expectedSize++;
+			assertThat(stompDecoder.getBufferSize()).isEqualTo(expectedSize);
+		}
+
+		assertThat(chunks.iterations).isEqualTo(0);
+		assertThat(chunks.size()).isEqualTo(expectedSize - header.length() + 1);
+
+		StringBuilder rest = new StringBuilder();
+		for (int i = expectedSize - header.length(); i < 100; i++) {
+			rest.append('a');
+		}
+		List<Message<byte[]>> messages = stompDecoder.decode(toByteBuffer(rest.append('\0').toString()));
+		assertThat(messages).hasSize(1);
+		assertThat(messages.get(0).getPayload()).hasSize(100);
+		assertThat(stompDecoder.getBufferSize()).isEqualTo(0);
+		assertThat(stompDecoder.getExpectedContentLength()).isNull();
+		assertThat(chunks.size()).isEqualTo(0);
+	}
+
 	private ByteBuffer toByteBuffer(String chunk) {
 		return ByteBuffer.wrap(chunk.getBytes(StandardCharsets.UTF_8));
+	}
+
+
+	@SuppressWarnings("serial")
+	private static class IterationCountingQueue extends LinkedBlockingQueue<ByteBuffer> {
+
+		private int iterations;
+
+		@Override
+		public Iterator<ByteBuffer> iterator() {
+			this.iterations++;
+			return super.iterator();
+		}
 	}
 
 }
